@@ -1,20 +1,7 @@
 /*
  * Operating Systems - Final Project: Mini Shell
  * executor.c: runs the command table.
- *
- * >>> THIS IS THE ONLY FILE YOU NEED TO EDIT. <<<
- *
- * Look for "TODO". Work in this order:
- *   1. command_execute()        Part 2: fork/exec, redirection, pipes, &
- *   2. handle_builtin()         Part 3: exit, cd
- *   3. setup_signals()          Part 3: ignore Ctrl-C, log children
- *   4. add_arg_with_wildcards() Bonus:  * and ?
- *
- * Helpers you can call (already written, see command.c):
- *   int  open_input_file(name)           -> fd or -1
- *   int  open_output_file(name, append)  -> fd or -1
- *   void exec_simple_command(sc)         -> run program in child, never returns
- *   void log_child_exit(pid, status)     -> append a line to shell.log
+ * Implementation of Part 2, Part 3 and wildcard bonus.
  */
 
 #include <stdio.h>
@@ -23,162 +10,319 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <fnmatch.h>
 #include <sys/wait.h>
+#include <sys/types.h>
 
 #include "command.h"
 
 void log_init(void);
-int  yyparse(void);
+int yyparse(void);
 
-/* ================================================================== */
-/* PART 2 - Execute the command table                                  */
-/* ================================================================== */
+/* Apply file redirections in a child process. Pipeline descriptors are
+ * connected first; explicit redirections then take precedence. */
+static int apply_redirections(const Command *c, int index)
+{
+    int last = (index == c->count - 1);
+    int fd;
+
+    if (index == 0 && c->in_file != NULL) {
+        fd = open_input_file(c->in_file);
+        if (fd < 0) return -1;
+        if (dup2(fd, STDIN_FILENO) < 0) {
+            perror("dup2 input");
+            close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+
+    if (last && c->out_file != NULL) {
+        fd = open_output_file(c->out_file, c->append);
+        if (fd < 0) return -1;
+        if (dup2(fd, STDOUT_FILENO) < 0) {
+            perror("dup2 output");
+            close(fd);
+            return -1;
+        }
+        /* >& and >>& use the same open file description for stdout/stderr. */
+        if (c->err_file != NULL && strcmp(c->err_file, c->out_file) == 0) {
+            if (dup2(fd, STDERR_FILENO) < 0) {
+                perror("dup2 error");
+                close(fd);
+                return -1;
+            }
+        }
+        close(fd);
+    } else if (last && c->err_file != NULL) {
+        fd = open_output_file(c->err_file, c->append);
+        if (fd < 0) return -1;
+        if (dup2(fd, STDERR_FILENO) < 0) {
+            perror("dup2 error");
+            close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+
+    return 0;
+}
+
+static void wait_for_child(pid_t pid)
+{
+    int status;
+    pid_t result;
+
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+
+    if (result == pid) {
+        /* If SIGCHLD reaped it first, this wait returns ECHILD instead. */
+        log_child_exit(pid, status);
+    } else if (result < 0 && errno != ECHILD) {
+        perror("waitpid");
+    }
+}
 
 void command_execute(Command *c)
 {
-	/* Empty line: nothing to do. */
-	if (c->count == 0) {
-		prompt();
-		return;
-	}
+    pid_t last_pid = -1;
+    int previous_read = -1;
 
-	/* Shows what the parser built. Remove this line once execution works. */
-	command_print(c);
+    if (c->count == 0) {
+        prompt();
+        return;
+    }
 
-	/* exit and cd run inside the shell itself (Part 3). */
-	if (handle_builtin(c)) {
-		command_clear(c);
-		prompt();
-		return;
-	}
+    if (handle_builtin(c)) {
+        command_clear(c);
+        prompt();
+        return;
+    }
 
-	/*
-	 * TODO (Part 2): run c->cmds[0] .. c->cmds[c->count - 1].
-	 *
-	 * Step A - one command, no redirection:
-	 *   fflush(stdout);
-	 *   pid = fork();
-	 *   in the child:  exec_simple_command(c->cmds[0]);
-	 *   in the parent: if (!c->background) and waitpid(pid, &status, 0) == pid,
-	 *                  call log_child_exit(pid, status) (Part 3 log)
-	 *   Test:  ls -al      ls -al /etc &
-	 *
-	 * Step B - redirection (c->in_file, c->out_file, c->err_file, c->append):
-	 *   1. Save the shell's own fds:  saved_in = dup(0), saved_out = dup(1), saved_err = dup(2)
-	 *   2. Open the file with open_input_file() / open_output_file()
-	 *   3. dup2(file_fd, 0 or 1 or 2); close(file_fd);
-	 *   4. fork + exec as in Step A (the child inherits fds 0/1/2)
-	 *   5. Restore: dup2(saved_in, 0) ... then close the saved fds
-	 *   Test:  ls -al > out    ls -al >> out    cat < out > out2    ls /tt >>& out2
-	 *
-	 * Step C - pipes (c->count > 1). For each command i:
-	 *   - stdin  = in_file (first cmd only) or the read end of the previous pipe
-	 *   - stdout = out_file (last cmd only) or the write end of a new pipe()
-	 *   - fork; the child calls exec_simple_command(c->cmds[i])
-	 *   - the parent closes the pipe ends it no longer needs
-	 *   Wait only for the LAST command's pid.
-	 *   Test:  ls -al | grep command | grep command.o > out
-	 *
-	 * Warning: if any copy of a pipe's write end stays open (also in the
-	 * shell!), the reader never sees end-of-file and the shell hangs.
-	 */
+    fflush(NULL);
 
-	command_clear(c);
-	prompt();
+    for (int i = 0; i < c->count; i++) {
+        int pipefd[2] = {-1, -1};
+        int has_next = (i < c->count - 1);
+
+        if (has_next && pipe(pipefd) < 0) {
+            perror("pipe");
+            if (previous_read >= 0) close(previous_read);
+            break;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            if (previous_read >= 0) close(previous_read);
+            if (pipefd[0] >= 0) close(pipefd[0]);
+            if (pipefd[1] >= 0) close(pipefd[1]);
+            break;
+        }
+
+        if (pid == 0) {
+            /* Child: connect the previous pipe to stdin. */
+            if (previous_read >= 0 && dup2(previous_read, STDIN_FILENO) < 0) {
+                perror("dup2 pipe input");
+                _exit(1);
+            }
+            /* Connect this command's stdout to the next pipe. */
+            if (has_next && dup2(pipefd[1], STDOUT_FILENO) < 0) {
+                perror("dup2 pipe output");
+                _exit(1);
+            }
+
+            if (previous_read >= 0) close(previous_read);
+            if (pipefd[0] >= 0) close(pipefd[0]);
+            if (pipefd[1] >= 0) close(pipefd[1]);
+
+            if (apply_redirections(c, i) < 0)
+                _exit(1);
+
+            exec_simple_command(c->cmds[i]);
+        }
+
+        /* Parent: it must close every pipe end it no longer needs. */
+        last_pid = pid;
+        if (previous_read >= 0)
+            close(previous_read);
+        if (pipefd[1] >= 0)
+            close(pipefd[1]);
+        previous_read = has_next ? pipefd[0] : -1;
+    }
+
+    if (previous_read >= 0)
+        close(previous_read);
+
+    if (!c->background && last_pid > 0)
+        wait_for_child(last_pid);
+
+    command_clear(c);
+    prompt();
 }
 
-/* ================================================================== */
-/* PART 3 - Built-in commands                                          */
-/* ================================================================== */
-
-/* Return 1 if the command was a built-in (and was handled), else 0. */
+/* Return 1 if the command was a built-in, otherwise 0. */
 int handle_builtin(Command *c)
 {
-	char **args = c->cmds[0]->args;
-	(void)args;
+    if (c->count != 1 || c->cmds[0]->argc == 0)
+        return 0;
 
-	/*
-	 * TODO (Part 3): exit
-	 *   if args[0] is "exit": print "Good bye!!" and exit(0).
-	 *
-	 * TODO (Part 3): cd [dir]
-	 *   if args[0] is "cd":
-	 *     dir = args[1], or getenv("HOME") when args[1] is NULL
-	 *     if chdir(dir) fails, perror("cd")
-	 *     return 1
-	 *
-	 * Why here and not in a child? A child's exit()/chdir() only affects
-	 * the child, not the shell.
-	 */
+    char **args = c->cmds[0]->args;
 
-	return 0;
+    if (strcmp(args[0], "exit") == 0) {
+        printf("Good bye!!\n");
+        fflush(stdout);
+        exit(0);
+    }
+
+    if (strcmp(args[0], "cd") == 0) {
+        const char *dir = args[1] ? args[1] : getenv("HOME");
+        if (dir == NULL) {
+            fprintf(stderr, "cd: HOME is not set\n");
+        } else if (chdir(dir) < 0) {
+            perror("cd");
+        }
+        return 1;
+    }
+
+    return 0;
 }
 
-/* ================================================================== */
-/* PART 3 - Signals                                                    */
-/* ================================================================== */
-
+/* Reap all children that have finished; log_child_exit is signal-safe. */
 static void sigchld_handler(int sig)
 {
-	(void)sig;
-	int saved_errno = errno;
+    int saved_errno = errno;
+    int status;
+    pid_t pid;
+    (void)sig;
 
-	/*
-	 * TODO (Part 3): reap every finished child and log it.
-	 *   loop: pid = waitpid(-1, &status, WNOHANG)
-	 *         while pid > 0: log_child_exit(pid, status)
-	 *
-	 * Note: a child is collected only once. Either this handler gets it
-	 * (and logs it), or the waitpid() in command_execute() gets it (and
-	 * that code must log it). If the handler wins, the waitpid() fails
-	 * with ECHILD, which just means "already finished".
-	 */
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+        log_child_exit(pid, status);
 
-	errno = saved_errno;
+    errno = saved_errno;
 }
 
 void setup_signals(void)
 {
-	(void)sigchld_handler;
+    struct sigaction sa;
 
-	/*
-	 * TODO (Part 3): ignore Ctrl-C in the shell.
-	 *   signal(SIGINT, SIG_IGN);
-	 *   (exec_simple_command() already restores it for programs.)
-	 *
-	 * TODO (Part 3): install sigchld_handler for SIGCHLD with sigaction(),
-	 *   using sa_flags = SA_RESTART so reading input is not interrupted.
-	 */
+    signal(SIGINT, SIG_IGN);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigchld_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+
+    if (sigaction(SIGCHLD, &sa, NULL) < 0)
+        perror("sigaction SIGCHLD");
 }
 
-/* ================================================================== */
-/* BONUS - Wildcards                                                   */
-/* ================================================================== */
-
-/* Called by the parser for every argument after the command name. */
+/* Expand a wildcard in the final path component while scanning its directory. */
 void add_arg_with_wildcards(SimpleCommand *sc, char *arg)
 {
-	/*
-	 * TODO (Bonus): if arg contains '*' or '?':
-	 *   - list the directory with opendir()/readdir()/closedir()
-	 *   - match names with fnmatch() (or regcomp()/regexec())
-	 *   - skip names starting with '.' unless the pattern does
-	 *   - sort the matches, add each with simple_command_add_arg(sc, strdup(name))
-	 *   - free(arg) if anything matched; otherwise add arg unchanged
-	 *   Test:  echo *    echo *.c    echo /etc/p*
-	 */
+    if (strchr(arg, '*') == NULL && strchr(arg, '?') == NULL) {
+        simple_command_add_arg(sc, arg);
+        return;
+    }
 
-	simple_command_add_arg(sc, arg);
+    char *slash = strrchr(arg, '/');
+    char *directory = NULL;
+    const char *pattern;
+    const char *prefix;
+    size_t prefix_len;
+
+    if (slash != NULL) {
+        size_t dir_len = (size_t)(slash - arg);
+        directory = (char *)malloc(dir_len + 2);
+        if (directory == NULL) {
+            simple_command_add_arg(sc, arg);
+            return;
+        }
+        if (dir_len == 0) {
+            strcpy(directory, "/");
+        } else {
+            memcpy(directory, arg, dir_len);
+            directory[dir_len] = '\0';
+        }
+        pattern = slash + 1;
+        prefix = arg;
+        prefix_len = (size_t)(slash - arg) + 1;
+    } else {
+        directory = strdup(".");
+        pattern = arg;
+        prefix = "";
+        prefix_len = 0;
+    }
+
+    DIR *dir = opendir(directory);
+    free(directory);
+    if (dir == NULL) {
+        simple_command_add_arg(sc, arg);
+        return;
+    }
+
+    char **matches = NULL;
+    size_t count = 0;
+    struct dirent *entry;
+    int show_hidden = (pattern[0] == '.');
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (!show_hidden && entry->d_name[0] == '.')
+            continue;
+        if (fnmatch(pattern, entry->d_name, 0) != 0)
+            continue;
+
+        size_t name_len = strlen(entry->d_name);
+        char *full_name = (char *)malloc(prefix_len + name_len + 1);
+        if (full_name == NULL)
+            continue;
+        if (prefix_len > 0)
+            memcpy(full_name, prefix, prefix_len);
+        memcpy(full_name + prefix_len, entry->d_name, name_len + 1);
+
+        char **new_matches = (char **)realloc(matches, (count + 1) * sizeof(char *));
+        if (new_matches == NULL) {
+            free(full_name);
+            break;
+        }
+        matches = new_matches;
+        matches[count++] = full_name;
+    }
+    closedir(dir);
+
+    if (count == 0) {
+        free(matches);
+        simple_command_add_arg(sc, arg);
+        return;
+    }
+
+    /* readdir order is filesystem-dependent; sort like a normal shell glob. */
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = i + 1; j < count; j++) {
+            if (strcmp(matches[i], matches[j]) > 0) {
+                char *tmp = matches[i];
+                matches[i] = matches[j];
+                matches[j] = tmp;
+            }
+        }
+    }
+
+    free(arg);
+    for (size_t i = 0; i < count; i++)
+        simple_command_add_arg(sc, matches[i]);
+    free(matches);
 }
-
-/* ================================================================== */
 
 int main(void)
 {
-	log_init();
-	setup_signals();
-	prompt();
-	yyparse();
-	printf("\nGood bye!!\n");   /* reached on Ctrl-D (end of input) */
-	return 0;
+    log_init();
+    setup_signals();
+    prompt();
+    yyparse();
+    printf("\nGood bye!!\n");
+    return 0;
 }
